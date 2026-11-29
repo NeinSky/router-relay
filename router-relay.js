@@ -34,12 +34,13 @@
  *   node router-relay.js [--port 8765] [--stream off|on|auto] [--host URL] [--host-reserved URL]
  *                        [--key KEY] [--model ID] [--conf path] [--proxy URL] [--log FILE]
  *                        [--route-order direct-first|proxy-first] [--timeout SEC] [--budget SEC]
- *                        [--probe on|off] [-v]
+ *                        [--max-body BYTES] [--probe on|off] [-v]
  *
  *   Defaults come from conf.txt next to this file (base_url - the main address - then
- *   base_url_reserved; api_key; port; stream; proxy; route_order; timeout; budget; probe). Use
- *   --host to point the relay somewhere else. The model is taken from the incoming request, so
- *   Cline may switch models freely.
+ *   base_url_reserved; api_key; model; port; stream; proxy; route_order; timeout; budget; probe).
+ *   Use --host to point the relay somewhere else. The model is taken from the incoming request,
+ *   so Cline may switch models freely; `conf.txt` `model` is only the *alias this relay serves*
+ *   (what Start-Cline.ps1 pins the client to, and what /health reports), never a routing decision.
  *
  *   PORT. --port wins over conf.txt `port`, which wins over 8765. A port of 0 lets the OS pick a
  *   free one; the real number is printed at startup and reported by /health. This is what makes
@@ -60,10 +61,20 @@
  *   both passes. Together they keep the relay inside the client's own timeout, so a stuck turn
  *   ends with a clear 502 instead of retrying for an hour after the client gave up.
  *
+ *   REQUEST SIZE. `max_body_bytes` (default 7864320 = 7.5 MiB) caps the JSON body sent upstream.
+ *   It exists because the client's own budget is blind to the sum it produces: Cline limits text
+ *   and image attachments separately (6 MB and 8 MB), while some upstreams - Selectel AI Gateway
+ *   among them - reject the *whole* body above 7.5 MiB with a bare
+ *   "400 Request body too large (limit 7864320 bytes)". Both client budgets can be satisfied
+ *   while their sum is over the upstream limit, so the relay refuses the request itself and names
+ *   the cause instead of replaying an opaque 400 that Cline retries until the turn dies. Set it to
+ *   0 to disable the check, or lower it for a stricter upstream.
+ *
  * ENDPOINTS
  *   POST /v1/chat/completions   translated to the upstream router
  *   GET  /v1/models             passed through to the upstream router
- *   GET  /health                local liveness check (also reports the failover route list)
+ *   GET  /health                local liveness check (also reports the failover route list, the
+ *                               model alias this relay serves, and the body cap)
  *
  * RESILIENCE
  *   The relay is meant to outlive broken requests: every request path is wrapped, client sockets
@@ -149,6 +160,19 @@ const REPLAY_FALLBACK_BUDGET_MS = 60000;
 const ROUTE_ORDERS = ['direct-first', 'proxy-first'];
 const DEFAULT_ROUTE_ORDER = 'direct-first';
 
+// Largest JSON body the relay will hand to the upstream. The value is Selectel AI Gateway's own
+// documented limit (7.5 MiB): anything above it is answered with a bare
+// "400 Request body too large (limit 7864320 bytes)". The cap has to live *here* - not in the
+// client - because the client's budgets never add up. Cline allows 6 MB of text and 8 MB of image
+// attachments in separate buckets, so a session that reads a handful of screenshots can sit at
+// "14 % of the text budget, 87 % of the media budget" and still produce an 8.16 MB body that the
+// upstream rejects. That is exactly what killed session 1795959698257_uwt9l on 2026-11-29: seven
+// screenshots (6.98 MB of base64, 84.6 % of the history) pushed the body to 103.8 % of this limit,
+// the 400 came back at 15:54:55, and Cline retried the same oversized context four times until the
+// run exited with code 1 twenty-six minutes later. Refusing it up front costs no tokens and turns a
+// blind retry loop into one error the caller can act on. 0 disables the check.
+const DEFAULT_MAX_BODY_BYTES = 7864320;
+
 function parseArgs(argv) {
 	// port and stream stay null until the config file has been consulted, otherwise an explicit
 	// `--port 8765` would be indistinguishable from the built-in default.
@@ -167,6 +191,7 @@ function parseArgs(argv) {
 		else if (a === '--route-order' || a === '-r') opts.routeOrder = argv[++i];
 		else if (a === '--timeout' || a === '-t') opts.timeout = argv[++i];
 		else if (a === '--budget') opts.budget = argv[++i];
+		else if (a === '--max-body' || a === '-M') opts.maxBody = argv[++i];
 		else if (a === '--probe') opts.probe = argv[++i];
 		else if (a === '--verbose' || a === '-v') opts.verbose = true;
 		else if (a === '--help' || a === '-h') opts.help = true;
@@ -286,6 +311,20 @@ function resolveProbe(cliValue, confValue) {
 	if (value === 'off' || value === 'false' || value === '0') return false;
 	console.error('router-relay: invalid probe "' + raw + '" (expected on or off)');
 	process.exit(2);
+}
+
+// The body cap takes a byte count. Unlike the port and the timeouts, 0 is meaningful here: it is
+// how an operator says "this upstream has no bound, do not police it", and refusing the value would
+// leave no way back to the old behaviour short of editing the source.
+function resolveMaxBodyBytes(cliValue, confValue) {
+	const raw = cliValue !== null && cliValue !== undefined ? cliValue : confValue;
+	if (raw === undefined || raw === null || raw === '') return DEFAULT_MAX_BODY_BYTES;
+	const bytes = Number(String(raw).trim());
+	if (!Number.isFinite(bytes) || !Number.isInteger(bytes) || bytes < 0) {
+		console.error('router-relay: invalid max_body_bytes "' + raw + '" (expected a non-negative integer byte count, 0 = no limit)');
+		process.exit(2);
+	}
+	return bytes;
 }
 
 function sendJson(res, status, obj) {
@@ -1175,6 +1214,35 @@ async function handleChat(opts, req, res) {
 
 		const model = payload.model;
 		const bodyText = JSON.stringify(payload);
+
+		// Refuse a body the upstream is known to drop, before a route is even picked. The upstream
+		// answers a bare "400 Request body too large" and Cline - having no way to tell a permanent
+		// size problem from a flake - retries the identical oversized context until the run dies.
+		// Failing here costs no tokens, names the real cause, and is the only place the true byte
+		// length is known: the client's own budgets (text and media) never add up to it.
+		if (opts.maxBodyBytes > 0 && bodyText.length > opts.maxBodyBytes) {
+			const over = bodyText.length - opts.maxBodyBytes;
+			log(opts, 'request body over the upstream limit', {
+				model,
+				bytes: bodyText.length,
+				limit: opts.maxBodyBytes,
+				over,
+				messages: (payload.messages || []).length,
+			});
+			failSafely(opts, res, 413, {
+				error: {
+					message:
+						'relay: request body is ' + bodyText.length + ' bytes, the upstream limit is ' +
+						opts.maxBodyBytes + ' (' + over + ' over). Cline limits text and image attachments ' +
+						'separately, so their sum can exceed this. Drop the old image attachments from the ' +
+						'conversation, start a new session, or raise max_body_bytes if the upstream allows it.',
+					type: 'invalid_request_error',
+					code: 'request_too_large',
+				},
+			});
+			return;
+		}
+
 		const started = Date.now();
 		// Passthrough is only offered to a client that explicitly asked for SSE: a non-streaming
 		// client (Hermes auxiliary calls, title generation) parses one JSON object and breaks on a
@@ -1415,11 +1483,17 @@ function main() {
 	opts.hostReserved = opts.hostReserved || conf.base_url_reserved || '';
 	opts.key = opts.key || conf.api_key || '';
 	opts.proxy = opts.proxy || conf.proxy || '';
+	// conf.txt `model` is the alias this relay serves, not a routing decision: the model still comes
+	// from the request (Cline may switch freely), and --model alone pins it. It is surfaced through
+	// /health and the startup banner because one upstream URL can host several models, and a port
+	// number alone does not say which one a given relay is actually wired to.
+	opts.modelAlias = opts.model || conf.model || '';
 	opts.port = resolvePort(opts.port, conf.port);
 	opts.streamMode = resolveStreamMode(opts.stream, conf.stream);
 	opts.routeOrder = resolveRouteOrder(opts.routeOrder, conf.route_order);
 	opts.timeoutMs = resolveSeconds(opts.timeout, conf.timeout, REQUEST_TIMEOUT_MS, 'timeout');
 	opts.budgetMs = resolveSeconds(opts.budget, conf.budget, REQUEST_BUDGET_MS, 'budget');
+	opts.maxBodyBytes = resolveMaxBodyBytes(opts.maxBody, conf.max_body_bytes);
 	opts.probe = resolveProbe(opts.probe, conf.probe);
 	if (!opts.host || !opts.key) {
 		console.error('router-relay: need an upstream host and api key (conf.txt or --host/--key)');
@@ -1452,7 +1526,7 @@ function main() {
 		try {
 			if (req.method === 'POST' && url === '/v1/chat/completions') return run(opts, res, handleChat(opts, req, res));
 			if (req.method === 'GET' && url === '/v1/models') return run(opts, res, handleModels(opts, res));
-			if (req.method === 'GET' && (url === '/health' || url === '/')) return sendJson(res, 200, { ok: true, port: opts.port, stream: opts.streamMode, route_order: opts.routeOrder, timeout_ms: opts.timeoutMs, budget_ms: opts.budgetMs, probe: opts.probe, upstream: opts.host, upstream_reserved: opts.hostReserved || null, proxy: opts.proxy || null, routes: opts.routes.map(describeRoute), cooling: opts.routeCooldown ? Array.from(opts.routeCooldown.entries()).map(([route, e]) => ({ route, strikes: e.strikes, until: new Date(e.until).toISOString() })) : [], passthrough_broken: (opts.passthroughBroken ? opts.routes.map(describeRoute).filter((route) => isPassthroughBroken(opts, route)) : []), pid: process.pid });
+			if (req.method === 'GET' && (url === '/health' || url === '/')) return sendJson(res, 200, { ok: true, port: opts.port, stream: opts.streamMode, route_order: opts.routeOrder, timeout_ms: opts.timeoutMs, budget_ms: opts.budgetMs, probe: opts.probe, model: opts.modelAlias || null, model_pinned: Boolean(opts.model), max_body_bytes: opts.maxBodyBytes, upstream: opts.host, upstream_reserved: opts.hostReserved || null, proxy: opts.proxy || null, routes: opts.routes.map(describeRoute), cooling: opts.routeCooldown ? Array.from(opts.routeCooldown.entries()).map(([route, e]) => ({ route, strikes: e.strikes, until: new Date(e.until).toISOString() })) : [], passthrough_broken: (opts.passthroughBroken ? opts.routes.map(describeRoute).filter((route) => isPassthroughBroken(opts, route)) : []), pid: process.pid });
 			return failSafely(opts, res, 404, { error: { message: 'relay: unknown route ' + req.method + ' ' + url, type: 'invalid_request_error' } });
 		} catch (err) {
 			log(opts, 'routing failed:', err && err.message ? err.message : String(err));
@@ -1484,7 +1558,7 @@ function main() {
 			if (opts.port !== address.port) log(opts, 'port 0 requested, OS assigned', address.port);
 			opts.port = address.port;
 		}
-		announce('router-relay listening on http://127.0.0.1:' + opts.port + '/v1  ->  ' + opts.routes.map(describeRoute).join('  ||  ') + ' (pid ' + process.pid + ', stream=' + opts.streamMode + ', order=' + opts.routeOrder + ', timeout=' + Math.round(opts.timeoutMs / 1000) + 's, budget=' + Math.round(opts.budgetMs / 1000) + 's, probe=' + (opts.probe ? 'on' : 'off') + ', failover order: ' + opts.routes.length + ' routes x ' + ROUTE_PASSES + ' passes; streaming clients get SSE, non-streaming clients get JSON)');
+		announce('router-relay listening on http://127.0.0.1:' + opts.port + '/v1  ->  ' + opts.routes.map(describeRoute).join('  ||  ') + ' (pid ' + process.pid + ', model=' + (opts.modelAlias || 'from request') + (opts.model ? ' pinned' : '') + ', stream=' + opts.streamMode + ', order=' + opts.routeOrder + ', timeout=' + Math.round(opts.timeoutMs / 1000) + 's, budget=' + Math.round(opts.budgetMs / 1000) + 's, max-body=' + (opts.maxBodyBytes ? opts.maxBodyBytes + 'B' : 'off') + ', probe=' + (opts.probe ? 'on' : 'off') + ', failover order: ' + opts.routes.length + ' routes x ' + ROUTE_PASSES + ' passes; streaming clients get SSE, non-streaming clients get JSON)');
 		startRouteProbe(opts);
 	});
 }

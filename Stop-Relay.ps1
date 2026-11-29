@@ -17,6 +17,13 @@
     being a proxy or a leftover socket. /health is served by the relay itself and reports its own
     pid, so another service cannot produce a matching answer by accident.
 
+    WHICH MODEL SITS BEHIND WHICH PORT
+      One upstream URL can host several models, so a port number alone does not say what a relay
+      is actually wired to. The listing therefore shows a Model column, taken - in this order -
+      from the /health answer, from the conf.txt next to the running script, and finally from the
+      `--model` flag on the command line. The conf.txt fallback is what makes an older relay
+      (started before /health reported a model) still show its alias: it is read read-only.
+
     HOW THE PORT OF A RUNNING RELAY IS FOUND
       The relay may have been started as `--port 8766`, or with no port at all (taken from
       conf.txt `port`), or with `--port 0` (the OS picked one). -Port therefore resolves in three
@@ -35,7 +42,7 @@
 
 .EXAMPLE
     .\Stop-Relay.ps1
-    Lists running relays (PID, port, stream mode, upstream). Stops nothing.
+    Lists running relays (PID, port, model, stream mode, upstream). Stops nothing.
 
 .EXAMPLE
     .\Stop-Relay.ps1 -Port 8765
@@ -128,6 +135,48 @@ function Get-RelayHealth {
     return $response
 }
 
+function Get-RelayConfModel {
+    <#
+        The `model` alias declared in the conf.txt that belongs to a relay process, or $null.
+
+        The relay itself reads conf.txt from the directory of router-relay.js, so the same file is
+        resolved here: the command line can point at another conf with --conf, and that path wins
+        when it is present. Reading this is read-only and never fails - a conf.txt that is missing,
+        unreachable, or has no `model` simply leaves the column empty, which is a normal state for a
+        relay that takes the model from the request.
+    #>
+    param([Parameter(Mandatory = $true)][string]$CommandLine)
+
+    $confPath = $null
+    if ($CommandLine -match '--conf[=\s]+("([^"]+)"|\S+)') {
+        $candidate = $Matches[1].Trim('"')
+        $confPath = $candidate
+    } else {
+        if ($CommandLine -match '(?:^|[\s"])([A-Za-z]:\\[^"]*?router-relay\.js)') {
+            $scriptPath = $Matches[1]
+            $confPath = Join-Path -Path (Split-Path -Parent $scriptPath) -ChildPath 'conf.txt'
+        }
+    }
+    if (-not $confPath) { return $null }
+
+    try {
+        if (-not (Test-Path -LiteralPath $confPath -PathType Leaf)) { return $null }
+        foreach ($line in (Get-Content -LiteralPath $confPath -ErrorAction Stop)) {
+            $entry = $line.Trim()
+            if (-not $entry -or $entry.StartsWith('#') -or $entry.StartsWith(';')) { continue }
+            $sep = $entry.IndexOf('=')
+            if ($sep -lt 1) { continue }
+            if ($entry.Substring(0, $sep).Trim() -ne 'model') { continue }
+            $value = $entry.Substring($sep + 1).Trim()
+            if ($value) { return $value }
+            return $null
+        }
+    } catch {
+        return $null
+    }
+    return $null
+}
+
 function Get-RelayInfo {
     <#
         Describes one relay process: the port it is reachable on, its /health report, and whether
@@ -161,6 +210,21 @@ function Get-RelayInfo {
     $streamMode = $null
     if ($health -and $health.PSObject.Properties['stream']) { $streamMode = $health.stream }
 
+    # Which model this relay serves. /health is authoritative when it reports one (newer relays do);
+    # the conf.txt next to the running script covers relays started before that field existed, which
+    # is the normal state right now - they keep serving until the operator restarts them by hand.
+    $model = $null
+    if ($health -and $health.PSObject.Properties['model'] -and $health.model) { $model = [string]$health.model }
+    if (-not $model) {
+        $model = Get-RelayConfModel -CommandLine $Process.CommandLine
+        if (-not $model -and $Process.CommandLine -match '--model[=\s]+("([^"]+)"|\S+)') {
+            $model = $Matches[1].Trim('"')
+        }
+    }
+    if ($model -and $health -and $health.PSObject.Properties['model_pinned'] -and $health.model_pinned) {
+        $model = "$model (pinned)"
+    }
+
     return [pscustomobject]@{
         ProcessId   = $processId
         Port        = $effectivePort
@@ -169,6 +233,7 @@ function Get-RelayInfo {
         # starting up, wedged, or bound nowhere at all.
         Confirmed   = [bool]($health -and [int]$health.pid -eq $processId)
         Upstream    = if ($health) { $health.upstream } else { $null }
+        Model       = $model
         Stream      = $streamMode
         CommandLine = $Process.CommandLine
     }
@@ -180,6 +245,7 @@ function Format-RelayRow {
     [pscustomobject]@{
         PID       = $Relay.ProcessId
         Port      = if ($null -ne $Relay.Port) { $Relay.Port } else { '?' }
+        Model     = if ($Relay.Model) { $Relay.Model } else { '-' }
         Stream    = if ($Relay.Stream) { $Relay.Stream } else { '-' }
         Upstream  = if ($Relay.Upstream) { $Relay.Upstream } else { '-' }
         Confirmed = if ($Relay.Confirmed) { 'yes' } else { 'no' }

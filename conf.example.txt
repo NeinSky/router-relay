@@ -1,6 +1,9 @@
 base_url=https://your-router.example.com/v1
 base_url_reserved=https://your-router-backup.example.com/v1
 api_key=sk-REPLACE_ME
+# The alias this relay serves. Start-Cline.ps1 pins the isolated profile to it, and /health plus the
+# startup banner report it, so a port can be matched to a model when one upstream hosts several.
+# Routing still follows the request: only --model pins the model for real.
 model=your-model-id
 
 # Optional: route upstream requests through a local HTTP proxy. Empty = direct.
@@ -38,3 +41,11 @@ budget=240
 # Optional: re-probe cooling routes in the background (on/off, default on) so a recovered path
 # comes back without a user request paying for the discovery.
 probe=on
+
+# Optional: largest JSON body sent upstream, in bytes. Default 7864320 (7.5 MiB), which is Selectel
+# AI Gateway's own limit; 0 disables the check. The cap is enforced by the relay because the
+# client's budgets never add up: Cline limits text (6 MB) and image attachments (8 MB) in separate
+# buckets, so a session with a few screenshots can satisfy both and still produce a body the
+# upstream rejects with a bare "400 Request body too large". Refusing it here costs no tokens and
+# names the cause. --max-body on the command line overrides this.
+max_body_bytes=7864320

@@ -96,13 +96,14 @@ Blank lines and lines starting with `#` or `;` are ignored.
 | `base_url` | Main upstream endpoint, including `/v1` (e.g. `https://router.cheap/v1`). |
 | `base_url_reserved` | Spare hostname, used as an extra failover route. |
 | `api_key` | Bearer token sent upstream. |
-| `model` | Read by `Start-Cline.ps1` to build the isolated profile. The relay itself takes the model from the request unless `--model` is passed. |
+| `model` | The alias this relay serves. Read by `Start-Cline.ps1` to build the isolated profile, and reported by `/health` and the startup banner so a port can be matched to a model. It is **not** a routing decision: the model still comes from the request unless `--model` pins it. |
 | `proxy` | Optional local HTTP proxy (e.g. `http://127.0.0.1:10809`). Empty = direct. The tunnel is built with `CONNECT` by the relay itself, so proxied requests stream exactly like direct ones. Requires an `https://` `base_url`. |
 | `port` | TCP port on `127.0.0.1`. Empty or absent = `8765`. `0` lets the OS pick a free port (printed at startup and reported by `/health`); any other number runs several relays side by side. **`--port` overrides this.** |
 | `stream` | `off` (default), `on` or `auto` — see [Streaming](#streaming). **`--stream` overrides this.** |
 | `route_order` | `direct-first` (default) or `proxy-first` — which path is tried first. **`--route-order` overrides this.** |
 | `timeout` | Seconds one upstream attempt may take. Default `120`. **`--timeout` overrides this.** |
 | `budget` | Seconds the whole request may take, across every route and both passes. Default `240`. **`--budget` overrides this.** |
+| `max_body_bytes` | Largest JSON body sent upstream, in bytes. Default `7864320` (7.5 MiB — Selectel AI Gateway's own limit); `0` disables the check. See [Request size](#request-size). **`--max-body` overrides this.** |
 | `probe` | `on` (default) or `off` — re-probe cooling routes in the background. **`--probe` overrides this.** |
 
 > **`conf.txt` is git-ignored.** Only `conf.example.txt` is committed. See
@@ -131,16 +132,40 @@ Failover is identical in both modes: a bad status or a failed connection is retr
 route *before* anything reaches the client, because the response headers are known before the
 first body byte is forwarded.
 
+### Request size
+
+The relay refuses a request body larger than `max_body_bytes` (default 7.5 MiB) instead of letting
+the upstream reject it with a bare `400 Request body too large (limit 7864320 bytes)`:
+
+```json
+{"error":{"message":"relay: request body is 8165661 bytes, the upstream limit is 7864320 (301341 over). …","type":"invalid_request_error","code":"request_too_large"}}
+```
+
+The cap lives here because the client's budgets never add up. Cline limits **text** (6 MB) and
+**image attachments** (8 MB) in two separate buckets, so a session can sit at 14 % of one and 87 %
+of the other and still produce a body the upstream will not accept. Concretely: seven screenshots
+read with `read_files` (6.98 MB of base64, 84.6 % of the whole history) pushed one session's body to
+8.17 MB, the upstream answered `400`, and the client retried the identical oversized context until
+the run died with exit code 1 — 26 minutes and $30 of tokens later.
+
+Refusing it up front costs nothing, is visible in the log as
+`request body over the upstream limit {bytes, limit, over, messages}`, and leaves the caller one
+message it can act on. Fix the session by starting a new one or clearing old image attachments;
+raise `max_body_bytes` only if the upstream really allows more.
+
 ## Endpoints
 
 | Method | Path | Behaviour |
 |---|---|---|
 | `POST` | `/v1/chat/completions` | Translated to the upstream router; SSE or JSON as described above. |
 | `GET` | `/v1/models` | Passed through to the upstream router (30 s timeout). |
-| `GET` | `/health`, `/` | Local liveness check. Returns `ok`, `port`, `stream`, `route_order`, `timeout_ms`, `budget_ms`, `probe`, `upstream`, `upstream_reserved`, `proxy`, `routes`, `cooling`, `passthrough_broken` and `pid`. |
+| `GET` | `/health`, `/` | Local liveness check. Returns `ok`, `port`, `stream`, `route_order`, `timeout_ms`, `budget_ms`, `probe`, `model`, `model_pinned`, `max_body_bytes`, `upstream`, `upstream_reserved`, `proxy`, `routes`, `cooling`, `passthrough_broken` and `pid`. |
 
 `/health` is what the launchers poll before starting a client, so it must answer even
-while every upstream route is down.
+while every upstream route is down. `model` is the alias from `conf.txt` `model` (or `--model`),
+`null` when neither is set; `model_pinned` is `true` when `--model` forces it over whatever the
+client asks for. Stop-Relay.ps1 prints it as the `Model` column, which is how a port is told apart
+from the other relays sharing the same upstream URL.
 
 ## CLI reference
 
@@ -148,7 +173,7 @@ while every upstream route is down.
 node router-relay.js [--port 8765] [--stream off|on|auto] [--host URL] [--host-reserved URL]
                      [--key KEY] [--model ID] [--conf path] [--proxy URL] [--log FILE]
                      [--route-order direct-first|proxy-first] [--timeout SEC] [--budget SEC]
-                     [--probe on|off] [-v]
+                     [--max-body BYTES] [--probe on|off] [-v]
 ```
 
 | Flag | Alias | Default | Meaning |
@@ -164,14 +189,15 @@ node router-relay.js [--port 8765] [--stream off|on|auto] [--host URL] [--host-r
 | `--route-order` | `-r` | `conf.txt` `route_order`, else `direct-first` | Which path is tried first. |
 | `--timeout` | `-t` | `conf.txt` `timeout`, else `120` | Seconds per upstream attempt. |
 | `--budget` | | `conf.txt` `budget`, else `240` | Seconds for the whole request. |
+| `--max-body` | `-M` | `conf.txt` `max_body_bytes`, else `7864320` | Largest body sent upstream, in bytes. `0` = no limit. |
 | `--probe` | | `conf.txt` `probe`, else `on` | Background re-probing of cooling routes. |
 | `--log` | | none | Append diagnostics to a file. |
 | `--verbose` | `-v` | off | Also echo diagnostics to the console. |
 | `--help` | `-h` | | Print the header comment of the script. |
 
 The relay refuses to start without a host and a key (exit code `2`), exits with code `2` on an
-invalid `--port`, `--stream`, `--route-order`, `--timeout`, `--budget` or `--probe` value, on a
-`proxy=` combined with a non-`https://` `base_url`, and exits with code `3` if the port is
+invalid `--port`, `--stream`, `--route-order`, `--timeout`, `--budget`, `--max-body` or `--probe`
+value, on a `proxy=` combined with a non-`https://` `base_url`, and exits with code `3` if the port is
 already in use.
 
 Running several relays side by side:
@@ -340,6 +366,11 @@ If a port is held by something else, the script says so and leaves it running (e
 The port of a relay is found from its listening socket, its `/health` answer, or its command line —
 so a relay started with no `--port` (port from `conf.txt`) or with `--port 0` is still found.
 
+With no parameters it prints a table and stops nothing. The `Model` column answers "which model is
+this port actually wired to?" — one upstream URL can host several, so the port alone does not say.
+The alias comes from `/health` when the relay reports one, otherwise from the `conf.txt` next to the
+running `router-relay.js` (read-only), which is what covers relays started before that field existed.
+
 | Parameter | Default | Meaning |
 |---|---|---|
 | `-Port <port>[,<port>]` | | Stop the relay(s) on these ports. Omit with `-All` to list instead. |
@@ -347,7 +378,7 @@ so a relay started with no `--port` (port from `conf.txt`) or with `--port 0` is
 | `-Force` | off | Do not ask for confirmation when stopping several at once. |
 
 ```powershell
-.\Stop-Relay.ps1                  # list running relays (PID, port, stream, upstream)
+.\Stop-Relay.ps1                  # list running relays (PID, port, model, stream, upstream)
 .\Stop-Relay.ps1 -Port 8765       # stop the relay on 8765
 .\Stop-Relay.ps1 -Port 8765,8766  # stop two, after confirmation
 .\Stop-Relay.ps1 -All             # stop every relay
